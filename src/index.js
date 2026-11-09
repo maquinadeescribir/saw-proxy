@@ -41,6 +41,62 @@ function fmt(sec) {
   return `${h}:${String(m).padStart(2, '0')}`
 }
 
+// ---- Private shuttle (Ride Systems, HTTP-only upstream -> proxied here) ----
+const SHUTTLE_BASE = 'http://www.citynationalplazala.ridesystems.net/Services/JSONPRelay.svc'
+const SHUTTLE_STOPS = {
+  'Union Station': { lat: 34.05622, lon: -118.23487 },
+  'City National Plaza': { lat: 34.05065, lon: -118.25716 },
+}
+let shuttleCache = null // { at, data }
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const R = 6371
+  const rad = (d) => (d * Math.PI) / 180
+  const dLat = rad(lat2 - lat1)
+  const dLon = rad(lon2 - lon1)
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2
+  return 2 * R * Math.asin(Math.sqrt(a))
+}
+
+async function getShuttle() {
+  if (shuttleCache && Date.now() - shuttleCache.at < 20000) return shuttleCache.data
+  const [vr, sr] = await Promise.all([
+    fetch(`${SHUTTLE_BASE}/GetMapVehiclePoints`),
+    fetch(`${SHUTTLE_BASE}/GetStopArrivalTimes?routeId=3`),
+  ])
+  if (!vr.ok || !sr.ok) throw new Error(`upstream ${vr.status}/${sr.status}`)
+  const rawV = await vr.json()
+  const rawS = await sr.json()
+  const vehicles = (Array.isArray(rawV) ? rawV : []).map((v) => ({
+    name: v.Name ?? '',
+    lat: v.Latitude,
+    lon: v.Longitude,
+    heading: v.Heading,
+    speed: v.GroundSpeed,
+    seconds: v.Seconds ?? null,
+    delayed: !!v.IsDelayed,
+    onRoute: !!v.IsOnRoute,
+  }))
+  const first = vehicles[0]
+  const stops = (Array.isArray(rawS) ? rawS : []).map((st) => {
+    const name = st.StopDescription ?? ''
+    const t = (st.Times && st.Times[0]) || null
+    const c = SHUTTLE_STOPS[name]
+    const distanceKm = first && c ? Math.round(haversineKm(first.lat, first.lon, c.lat, c.lon) * 100) / 100 : null
+    return {
+      name,
+      etaSeconds: t ? t.Seconds ?? null : null,
+      etaText: t ? t.Text ?? null : null,
+      arriving: t ? !!t.IsArriving : false,
+      departed: t ? !!t.IsDeparted : false,
+      distanceKm,
+    }
+  })
+  const data = { vehicles, stops }
+  shuttleCache = { at: Date.now(), data }
+  return data
+}
+
 let metroCache = null // { at, feed } shared across requests in the same isolate
 
 export default {
@@ -177,6 +233,14 @@ export default {
       }
     }
 
+    if (url.pathname === '/shuttle') {
+      try {
+        return json(await getShuttle())
+      } catch (err) {
+        return json({ error: err.message }, 502)
+      }
+    }
+
     // Raw trip updates (delays / cancellations) — kept for debugging.
     if (url.pathname === '/metrolink/trips') {
       try {
@@ -206,6 +270,6 @@ export default {
       }
     }
 
-    return json({ ok: true, usage: 'GET /metrolink/board?dir=toLA|toFullerton | GET /metrolink/trips | GET /lametro/board?station=union|7th&lines=A,D' })
+    return json({ ok: true, usage: 'GET /metrolink/board?dir=toLA|toFullerton | GET /metrolink/trips | GET /shuttle | GET /lametro/board?station=union|7th&lines=A,D' })
   },
 }
