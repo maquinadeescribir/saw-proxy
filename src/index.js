@@ -127,6 +127,8 @@ export default {
     // ETA - scheduled (never the feed's own delay). Swiftly allows 180 req / 15 min, so cache 45 s.
     if (url.pathname === '/lametro/board') {
       try {
+        const station = url.searchParams.get('station') === '7th' ? '7th' : 'union'
+        const lineSet = new Set((url.searchParams.get('lines') || 'A,D').toUpperCase().split(',').map((x) => x.trim()).filter(Boolean))
         const nowSec = Math.floor(Date.now() / 1000)
         if (!metroCache || nowSec - metroCache.at > 45) {
           const upstream = await fetch('https://api.goswift.ly/real-time/lametro-rail/gtfs-rt-trip-updates', {
@@ -140,7 +142,7 @@ export default {
         const rows = []
         for (const e of metroCache.feed.entity ?? []) {
           const tu = e.tripUpdate
-          const sched = METRO[tu?.trip?.tripId ?? '']
+          const sched = (METRO[tu?.trip?.tripId ?? ''] ?? []).find((m) => m.st === station && lineSet.has((m.l || '').charAt(0)))
           if (!sched) continue
           const rel = tu.trip.scheduleRelationship // 3 = CANCELED, 7 = DELETED
           const cancelled = rel === 3 || rel === 7
@@ -204,6 +206,6 @@ export default {
       }
     }
 
-    return json({ ok: true, usage: 'GET /metrolink/board?dir=toLA|toFullerton | GET /metrolink/trips | GET /lametro/board' })
+    return json({ ok: true, usage: 'GET /metrolink/board?dir=toLA|toFullerton | GET /metrolink/trips | GET /lametro/board?station=union|7th&lines=A,D' })
   },
 }
