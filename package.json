@@ -1,0 +1,9 @@
+{
+  "name": "saw-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "gtfs-realtime-bindings": "^2.2.0"
+  }
+}

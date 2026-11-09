@@ -1,0 +1,209 @@
+// Saw proxy — holds Metrolink's secret key server-side and exposes CORS-friendly JSON.
+// The browser app can't call Metrolink directly (keyed + no CORS), so this sits in between.
+import GtfsRealtimeBindings from 'gtfs-realtime-bindings'
+import TRIPS from './trips.js'
+import METRO from './lametro.js'
+
+const FULLERTON = '174'
+const LA_UNION = '107'
+const LA_TZ = 'America/Los_Angeles'
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...CORS, 'Content-Type': 'application/json' },
+  })
+}
+
+// Seconds since midnight in a given IANA timezone (DST-safe). Used to compare
+// scheduled departures (HH:MM:SS) with real-time predictions (unix epoch).
+function secsSinceMidnight(unixSec, tz) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(new Date(unixSec * 1000))
+  const get = (t) => Number(parts.find((p) => p.type === t)?.value ?? 0)
+  return get('hour') * 3600 + get('minute') * 60 + get('second')
+}
+
+function fmt(sec) {
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  return `${h}:${String(m).padStart(2, '0')}`
+}
+
+let metroCache = null // { at, feed } shared across requests in the same isolate
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url)
+
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS })
+    }
+
+    // Departure board, either direction: Fullerton → LA Union (default) or LA Union → Fullerton.
+    // Static schedule (train #, line, destination, scheduled time at both stations) is bundled
+    // (src/trips.js); real-time predictions (ETA + cancellations) come from Metrolink's keyed feed.
+    if (url.pathname === '/metrolink/board') {
+      try {
+        const dir = url.searchParams.get('dir') === 'toFullerton' ? 'toFullerton' : 'toLA'
+        const boardStop = dir === 'toLA' ? FULLERTON : LA_UNION
+
+        const upstream = await fetch('https://metrolink-gtfsrt.gbsdigital.us/feed/gtfsrt-trips', {
+          headers: { 'X-Api-Key': env.METROLINK_KEY },
+        })
+        if (!upstream.ok) return json({ error: `upstream ${upstream.status}` }, 502)
+
+        const buf = await upstream.arrayBuffer()
+        const feed = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(new Uint8Array(buf))
+        const nowSec = Math.floor(Date.now() / 1000)
+        const nowMid = secsSinceMidnight(nowSec, LA_TZ)
+
+        const rows = []
+        for (const e of feed.entity ?? []) {
+          const tu = e.tripUpdate
+          const tripId = tu?.trip?.tripId ?? ''
+          const sched = TRIPS[tripId]
+          if (!sched) continue
+
+          const isToLA = sched.fseq < sched.useq // Fullerton before LA Union = heading to LA
+          if (dir === 'toLA' && !isToLA) continue
+          if (dir === 'toFullerton' && isToLA) continue
+
+          const rel = tu.trip.scheduleRelationship // number: 3 = CANCELED, 7 = DELETED
+          const cancelled = rel === 3 || rel === 7
+          const schedTime = dir === 'toLA' ? sched.fdep : sched.udep
+
+          let etaSec = null
+          for (const s of tu.stopTimeUpdate ?? []) {
+            if (s.stopId === boardStop) {
+              const t = Number(s.departure?.time ?? s.arrival?.time ?? 0)
+              if (t > 0) etaSec = t
+            }
+          }
+
+          const etaMid = etaSec != null ? secsSinceMidnight(etaSec, LA_TZ) : null
+          // NOTE: delay is COMPUTED (ETA − schedule). The feed's own `delay` field is
+          // frequently 0 even when a train is late, so it cannot be trusted.
+          const delaySec = etaMid != null ? etaMid - schedTime : null
+
+          rows.push({ train: sched.n, line: sched.r, dest: sched.d, sched: schedTime, etaMid, delaySec, cancelled })
+        }
+
+        // window: keep trains that left within the last 20 min, and up to 3 h ahead
+        const upcoming = rows.filter(
+          (r) => (r.etaMid ?? r.sched) >= nowMid - 1200 && (r.etaMid ?? r.sched) <= nowMid + 3 * 3600,
+        )
+        upcoming.sort((a, b) => (a.etaMid ?? a.sched) - (b.etaMid ?? b.sched))
+
+        const board = upcoming.map((r) => ({
+          train: r.train,
+          line: r.line,
+          dest: r.dest,
+          sched: fmt(r.sched),
+          eta: r.etaMid != null ? fmt(r.etaMid) : null,
+          delayMin: r.delaySec != null ? Math.max(0, Math.round(r.delaySec / 60)) : null,
+          status: r.cancelled ? 'cancelled' : r.delaySec == null ? 'no_live' : r.delaySec > 60 ? 'late' : 'on_time',
+        }))
+
+        return json({ board, dir, generatedAt: nowSec })
+      } catch (err) {
+        return json({ error: err.message }, 500)
+      }
+    }
+
+    // LA Metro rail board at Union Station (A/B/D lines) via Swiftly GTFS-RT. Same approach as
+    // Metrolink: static schedule (src/lametro.js) joined to live trip-updates, delay COMPUTED as
+    // ETA - scheduled (never the feed's own delay). Swiftly allows 180 req / 15 min, so cache 45 s.
+    if (url.pathname === '/lametro/board') {
+      try {
+        const nowSec = Math.floor(Date.now() / 1000)
+        if (!metroCache || nowSec - metroCache.at > 45) {
+          const upstream = await fetch('https://api.goswift.ly/real-time/lametro-rail/gtfs-rt-trip-updates', {
+            headers: { Authorization: env.SWIFTLY_KEY },
+          })
+          if (!upstream.ok) return json({ error: `upstream ${upstream.status}` }, 502)
+          const feed = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(new Uint8Array(await upstream.arrayBuffer()))
+          metroCache = { at: nowSec, feed }
+        }
+        const nowMid = secsSinceMidnight(nowSec, LA_TZ)
+        const rows = []
+        for (const e of metroCache.feed.entity ?? []) {
+          const tu = e.tripUpdate
+          const sched = METRO[tu?.trip?.tripId ?? '']
+          if (!sched) continue
+          const rel = tu.trip.scheduleRelationship // 3 = CANCELED, 7 = DELETED
+          const cancelled = rel === 3 || rel === 7
+          let etaSec = null
+          for (const s of tu.stopTimeUpdate ?? []) {
+            if (s.stopId === sched.s) {
+              const t = Number(s.departure?.time ?? s.arrival?.time ?? 0)
+              if (t > 0) etaSec = t
+            }
+          }
+          const etaMid = etaSec != null ? secsSinceMidnight(etaSec, LA_TZ) : null
+          const delaySec = etaMid != null ? etaMid - sched.t : null
+          rows.push({ route: sched.r, line: sched.l, dest: sched.d, sched: sched.t, etaMid, delaySec, cancelled })
+        }
+        const upcoming = rows.filter((r) => {
+          const t = r.etaMid ?? r.sched
+          return t >= nowMid - 300 && t <= nowMid + 3600 // last 5 min .. next hour (frequent service)
+        })
+        upcoming.sort((a, b) => (a.etaMid ?? a.sched) - (b.etaMid ?? b.sched))
+        const board = upcoming.slice(0, 12).map((r) => ({
+          route: r.route,
+          line: r.line,
+          dest: r.dest,
+          sched: fmt(r.sched),
+          eta: r.etaMid != null ? fmt(r.etaMid) : null,
+          delayMin: r.delaySec != null ? Math.max(0, Math.round(r.delaySec / 60)) : null,
+          status: r.cancelled ? 'cancelled' : r.delaySec == null ? 'no_live' : r.delaySec > 60 ? 'late' : 'on_time',
+        }))
+        return json({ board, generatedAt: nowSec })
+      } catch (err) {
+        return json({ error: err.message }, 500)
+      }
+    }
+
+    // Raw trip updates (delays / cancellations) — kept for debugging.
+    if (url.pathname === '/metrolink/trips') {
+      try {
+        const upstream = await fetch('https://metrolink-gtfsrt.gbsdigital.us/feed/gtfsrt-trips', {
+          headers: { 'X-Api-Key': env.METROLINK_KEY },
+        })
+        if (!upstream.ok) return json({ error: `upstream ${upstream.status}` }, 502)
+        const buf = await upstream.arrayBuffer()
+        const feed = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(new Uint8Array(buf))
+        const trips = (feed.entity ?? [])
+          .filter((e) => e.tripUpdate)
+          .map((e) => {
+            const tu = e.tripUpdate
+            const stop = tu.stopTimeUpdate && tu.stopTimeUpdate[0]
+            const delay = stop && (stop.arrival?.delay ?? stop.departure?.delay ?? 0)
+            return {
+              tripId: tu.trip?.tripId ?? '',
+              routeId: tu.trip?.routeId ?? '',
+              stopId: stop?.stopId ?? '',
+              delaySec: delay || 0,
+              cancelled: [3, 7].includes(tu.trip?.scheduleRelationship),
+            }
+          })
+        return json({ trips })
+      } catch (err) {
+        return json({ error: err.message }, 500)
+      }
+    }
+
+    return json({ ok: true, usage: 'GET /metrolink/board?dir=toLA|toFullerton | GET /metrolink/trips | GET /lametro/board' })
+  },
+}
