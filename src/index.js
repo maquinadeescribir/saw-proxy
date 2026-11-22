@@ -10,7 +10,7 @@ const LA_TZ = 'America/Los_Angeles'
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
 }
 
@@ -270,6 +270,30 @@ export default {
       }
     }
 
-    return json({ ok: true, usage: 'GET /metrolink/board?dir=toLA|toFullerton | GET /metrolink/trips | GET /shuttle | GET /lametro/board?station=union|7th&lines=A,D' })
+    // Vet queue — the Android app uploads handles to vet; read them back here.
+    if (url.pathname === '/vetqueue') {
+      try {
+        if (request.method === 'POST') {
+          const body = await request.json()
+          const incoming = Array.isArray(body?.handles)
+            ? body.handles.map((h) => String(h).trim()).filter(Boolean)
+            : []
+          const existing = JSON.parse((await env.VET_QUEUE.get('queue')) || '[]')
+          const merged = [...new Set([...existing, ...incoming])]
+          await env.VET_QUEUE.put('queue', JSON.stringify(merged))
+          return json({ ok: true, count: merged.length, handles: merged })
+        }
+        if (request.method === 'DELETE') {
+          await env.VET_QUEUE.delete('queue')
+          return json({ ok: true, handles: [] })
+        }
+        const handles = JSON.parse((await env.VET_QUEUE.get('queue')) || '[]')
+        return json({ ok: true, handles })
+      } catch (err) {
+        return json({ error: err.message }, 500)
+      }
+    }
+
+    return json({ ok: true, usage: 'GET /metrolink/board?dir=toLA|toFullerton | GET /metrolink/trips | GET /shuttle | GET /lametro/board?station=union|7th&lines=A,D | POST/GET/DELETE /vetqueue' })
   },
 }
