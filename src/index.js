@@ -163,6 +163,68 @@ async function handleLlm(request, env, url) {
   }
 }
 
+// ---- Ollama proxy (free local LLM running on the user's own computer) ----
+// The app sends an opaque Bearer secret — never the computer's address. We check
+// it against OLLAMA_PROXY_SECRET, then forward to the real Ollama server whose
+// address lives only in OLLAMA_BASE (both set server-side via `wrangler secret put`).
+function ollamaAuthorized(request, env) {
+  const token = bearer(request)
+  const expected = env.OLLAMA_PROXY_SECRET || ''
+  if (!expected || !token) return false // fail closed: no secret configured -> nobody in
+  const a = new TextEncoder().encode(token)
+  const b = new TextEncoder().encode(expected)
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i]
+  return diff === 0
+}
+
+async function handleOllama(request, env, url) {
+  try {
+    if (!ollamaAuthorized(request, env)) return json({ error: 'unauthorized' }, 401)
+    const base = env.OLLAMA_BASE
+    if (!base) return json({ error: 'ollama not configured' }, 503)
+    const root = base.replace(/\/+$/, '')
+
+    if (url.pathname === '/api/ollama/models') {
+      if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405)
+      const upstream = await fetch(`${root}/api/tags`)
+      if (!upstream.ok) return json({ error: `upstream ${upstream.status}`, status: upstream.status }, 502)
+      const data = await upstream.json()
+      const models = (Array.isArray(data?.models) ? data.models : [])
+        .map((m) => (typeof m?.name === 'string' ? m.name : ''))
+        .filter(Boolean)
+      return json({ models })
+    }
+
+    if (url.pathname === '/api/ollama/chat') {
+      if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405)
+      const body = await request.json().catch(() => null)
+      const model = typeof body?.model === 'string' ? body.model.trim() : ''
+      if (!model) return json({ error: 'model required' }, 400)
+      const messages = Array.isArray(body?.messages) ? body.messages : []
+      const system = typeof body?.system === 'string' ? body.system : ''
+      const upstream = await fetch(`${root}/api/chat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model, system, messages, stream: false }),
+      })
+      if (upstream.status !== 200) {
+        const detail = await upstream.text().catch(() => '')
+        return json({ error: 'upstream error', status: upstream.status, detail: detail.slice(0, 400) }, 502)
+      }
+      const data = await upstream.json()
+      const text = data?.message?.content ?? data?.response ?? ''
+      if (!text) return json({ error: 'empty upstream reply' }, 502)
+      return json({ text })
+    }
+
+    return json({ error: 'not found' }, 404)
+  } catch {
+    return json({ error: 'ollama request failed' }, 500)
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url)
@@ -338,6 +400,10 @@ export default {
       return handleLlm(request, env, url)
     }
 
+    if (url.pathname === '/api/ollama/chat' || url.pathname === '/api/ollama/models') {
+      return handleOllama(request, env, url)
+    }
+
     // Vet queue — the Android app uploads handles to vet; read them back here.
     if (url.pathname === '/vetqueue') {
       try {
@@ -362,6 +428,6 @@ export default {
       }
     }
 
-    return json({ ok: true, usage: 'GET /metrolink/board?dir=toLA|toFullerton | GET /metrolink/trips | GET /shuttle | GET /lametro/board?station=union|7th&lines=A,D | POST/GET/DELETE /vetqueue' })
+    return json({ ok: true, usage: 'GET /metrolink/board?dir=toLA|toFullerton | GET /metrolink/trips | GET /shuttle | GET /lametro/board?station=union|7th&lines=A,D | POST/GET/DELETE /vetqueue | POST/GET /api/ollama/chat /api/ollama/models' })
   },
 }

@@ -6,6 +6,13 @@ account_id = "63c1ec08bdca306cc0f809dfcfd994a7"
 # Metrolink key is NOT here — it goes in as a secret:
 #   npx wrangler secret put METROLINK_KEY
 
+# Ollama proxy secrets (NOT in the repo):
+#   OLLAMA_PROXY_SECRET — the opaque Bearer token the app sends (long, random).
+#   OLLAMA_BASE          — where the Worker reaches the user's Ollama server
+#                          (e.g. a Cloudflare Tunnel hostname: https://ollama.example.com)
+#   npx wrangler secret put OLLAMA_PROXY_SECRET
+#   npx wrangler secret put OLLAMA_BASE
+
 [[kv_namespaces]]
 binding = "VET_QUEUE"
 id = "acbda827180c4098b6a467c37e5a275b"
