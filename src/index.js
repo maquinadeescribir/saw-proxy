@@ -11,7 +11,7 @@ const LA_TZ = 'America/Los_Angeles'
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 }
 
 function json(data, status = 200) {
@@ -98,6 +98,67 @@ async function getShuttle() {
 }
 
 let metroCache = null // { at, feed } shared across requests in the same isolate
+
+function bearer(request) {
+  const m = /^Bearer\s+(.+)$/i.exec(request.headers.get('Authorization') || '')
+  return m ? m[1].trim() : ''
+}
+
+async function handleLlm(request, env, url) {
+  try {
+    if (url.pathname === '/api/llm/key') {
+      if (request.method === 'POST') {
+        const body = await request.json().catch(() => null)
+        const key = typeof body?.key === 'string' ? body.key.trim() : ''
+        if (!key) return json({ error: 'key required' }, 400)
+        const token = crypto.randomUUID()
+        await env.LLM_KEYS.put(token, key)
+        return json({ token })
+      }
+      if (request.method === 'DELETE') {
+        const token = bearer(request)
+        if (!token) return json({ error: 'unauthorized' }, 401)
+        await env.LLM_KEYS.delete(token)
+        return json({ ok: true })
+      }
+      return json({ error: 'method not allowed' }, 405)
+    }
+    // /api/llm/chat
+    if (request.method !== 'POST') return json({ error: 'method not allowed' }, 405)
+    const token = bearer(request)
+    if (!token) return json({ error: 'unauthorized' }, 401)
+    const body = await request.json().catch(() => null)
+    const text = typeof body?.text === 'string' ? body.text.trim() : ''
+    if (!text) return json({ error: 'text required' }, 400)
+    if (body.history !== undefined && !Array.isArray(body.history)) return json({ error: 'history must be an array' }, 400)
+    const history = body.history || []
+    const key = await env.LLM_KEYS.get(token)
+    if (!key) return json({ error: 'unauthorized' }, 401)
+    const messages = [
+      ...history
+        .filter((h) => h && (h.role === 'user' || h.role === 'assistant') && typeof h.text === 'string')
+        .map((h) => ({ role: h.role, content: h.text })),
+      { role: 'user', content: body.text },
+    ]
+    const upstream = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: env.LLM_MODEL || 'claude-sonnet-4-20250514',
+        max_tokens: 300,
+        system: typeof body.system === 'string' ? body.system : undefined,
+        messages,
+      }),
+    })
+    if (upstream.status !== 200) return json({ error: 'upstream error' }, 502)
+    const data = await upstream.json()
+    const out = (data?.content || []).map((c) => c?.text || '').join('')
+    if (!out) return json({ error: 'empty upstream reply' }, 502)
+    return json({ text: out })
+  } catch {
+    return json({ error: 'llm request failed' }, 500)
+  }
+}
 
 export default {
   async fetch(request, env) {
@@ -268,6 +329,10 @@ export default {
       } catch (err) {
         return json({ error: err.message }, 500)
       }
+    }
+
+    if (url.pathname === '/api/llm/key' || url.pathname === '/api/llm/chat') {
+      return handleLlm(request, env, url)
     }
 
     // Vet queue — the Android app uploads handles to vet; read them back here.
