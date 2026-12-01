@@ -144,13 +144,16 @@ async function handleLlm(request, env, url) {
       method: 'POST',
       headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
       body: JSON.stringify({
-        model: env.LLM_MODEL || 'claude-sonnet-4-20250514',
+        model: env.LLM_MODEL || 'claude-sonnet-5-5',
         max_tokens: 300,
         system: typeof body.system === 'string' ? body.system : undefined,
         messages,
       }),
     })
-    if (upstream.status !== 200) return json({ error: 'upstream error' }, 502)
+    if (upstream.status !== 200) {
+      const detail = await upstream.text().catch(() => '')
+      return json({ error: 'upstream error', status: upstream.status, detail: detail.slice(0, 400) }, 502)
+    }
     const data = await upstream.json()
     const out = (data?.content || []).map((c) => c?.text || '').join('')
     if (!out) return json({ error: 'empty upstream reply' }, 502)
